@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: nextmovie
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-free.txt
+    startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: ENV
+        value: production
+      - key: EMBEDDING_BACKEND
+        value: lightweight
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TMDB_READ_ACCESS_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false

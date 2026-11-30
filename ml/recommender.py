@@ -1,4 +1,5 @@
 import argparse
+import importlib.util
 import math
 import os
 import re
@@ -27,10 +28,14 @@ HF_INFERENCE_URL = "https://router.huggingface.co/hf-inference/models/BAAI/bge-m
 
 
 def get_embedding_backend() -> str:
+    if EMBEDDING_BACKEND == "lightweight":
+        return "lightweight"
     if EMBEDDING_BACKEND == "hf_api" and HF_API_TOKEN and not _HF_API_DISABLED:
         return "hf_api"
     if EMBEDDING_BACKEND == "auto" and HF_API_TOKEN and not _HF_API_DISABLED:
         return "hf_api"
+    if importlib.util.find_spec("sentence_transformers") is None:
+        return "lightweight"
     return "local"
 
 
@@ -190,6 +195,90 @@ def rerank_candidates(
 # causing an ImportError on API startup, making ALL prompt-based and language-
 # filtered recommendations fail (CineBuddy chat, home search, all genre/language
 # rows).
+_LIGHTWEIGHT_GENRE_CUES: list[tuple[re.Pattern, list[str]]] = [
+    (re.compile(r"\b(anime|manga|shonen|ghibli)\b", re.I), ["Anime", "Animation"]),
+    (re.compile(r"\b(k-?drama|korean drama|korean series)\b", re.I), ["K-Drama"]),
+    (re.compile(r"\b(tv series|web series|series|tv show|shows|binge)\b", re.I), ["TV Series"]),
+    (re.compile(r"\b(feel-?good|comfort|heartwarming|uplifting|relax|reflective)\b", re.I), ["Comedy", "Family", "Drama", "Romance"]),
+    (re.compile(r"\b(thriller|suspense|gripping|tension|dark)\b", re.I), ["Thriller", "Crime", "Mystery"]),
+    (re.compile(r"\b(crime|detective|investigation|murder|police|gritty)\b", re.I), ["Crime", "Mystery", "Thriller"]),
+    (re.compile(r"\b(mind-?bending|twist|puzzle|psychological)\b", re.I), ["Mystery", "Thriller", "Science Fiction", "Sci-Fi & Fantasy"]),
+    (re.compile(r"\b(action|adventure|octane|exciting)\b", re.I), ["Action", "Adventure", "Action & Adventure"]),
+    (re.compile(r"\b(comedy|funny|hilarious|laugh|witty)\b", re.I), ["Comedy"]),
+    (re.compile(r"\b(romance|romantic|love|date)\b", re.I), ["Romance", "Drama"]),
+    (re.compile(r"\b(horror|scary|chilling|ghost|terrifying)\b", re.I), ["Horror", "Thriller"]),
+    (re.compile(r"\b(sci-?fi|space|future|science fiction|fantasy)\b", re.I), ["Science Fiction", "Sci-Fi & Fantasy", "Fantasy"]),
+]
+
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "best", "top", "good",
+    "great", "movie", "movies", "film", "films", "cinema", "show", "shows", "series",
+    "recommend", "suggest", "watch", "want", "feel", "like", "watching", "alone",
+    "acclaimed", "masterclass", "most", "some", "about", "what", "which", "please",
+    "give", "another", "more", "version", "matching", "similar", "plot", "story",
+}
+
+
+def _lightweight_prompt_candidates(
+    prompt: str,
+    languages: list[str] | None = None,
+    limit: int = 10,
+) -> list[dict]:
+    """Zero-ML lightweight retrieval mode for 512 MB free-tier hosts (no PyTorch RAM needed)."""
+    target_genres: list[str] = []
+    for pat, genres in _LIGHTWEIGHT_GENRE_CUES:
+        if pat.search(prompt):
+            for g in genres:
+                if g not in target_genres:
+                    target_genres.append(g)
+
+    keywords = [
+        w for w in re.findall(r"[a-zA-Z0-9]+", prompt.lower())
+        if len(w) >= 3 and w not in _STOPWORDS
+    ]
+
+    q = (
+        supabase.table("movies")
+        .select("tmdb_id, title, original_language, release_date, vote_average, popularity, genres, poster_path, metadata_soup")
+        .not_.is_("poster_path", "null")
+    )
+    if languages:
+        q = q.in_("original_language", languages)
+    if target_genres:
+        q = q.overlaps("genres", target_genres)
+
+    rows = q.order("vote_average", desc=True).limit(max(limit * 6, 80)).execute().data or []
+
+    # Broaden if strict genre overlap returned sparse pool
+    if len(rows) < limit:
+        q2 = (
+            supabase.table("movies")
+            .select("tmdb_id, title, original_language, release_date, vote_average, popularity, genres, poster_path, metadata_soup")
+            .not_.is_("poster_path", "null")
+        )
+        if languages:
+            q2 = q2.in_("original_language", languages)
+        extra = q2.order("popularity", desc=True).limit(max(limit * 4, 50)).execute().data or []
+        seen = {int(r["tmdb_id"]) for r in rows}
+        for r in extra:
+            if int(r["tmdb_id"]) not in seen:
+                rows.append(r)
+
+    target_set = set(target_genres)
+    scored_candidates: list[dict] = []
+    for r in rows:
+        item = dict(r)
+        text_blob = f"{item.get('title', '')} {item.get('metadata_soup', '')}".lower()
+        item_genres = set(item.get("genres") or [])
+        genre_hits = len(item_genres & target_set)
+        kw_hits = sum(1 for kw in keywords if kw in text_blob)
+        sim = 0.62 + min(0.24, genre_hits * 0.08) + min(0.12, kw_hits * 0.04)
+        item["similarity"] = round(min(0.98, sim), 4)
+        scored_candidates.append(item)
+
+    return rerank_candidates(scored_candidates, preferred_languages=languages, limit=limit)
+
+
 def recommend_from_prompt(
     prompt: str,
     languages: list[str] | None = None,
@@ -201,11 +290,13 @@ def recommend_from_prompt(
       1. Explicit `languages` list passed by the caller (e.g. ["ml"] for a
          Malayalam Cinema row) — used as a hard vector-search filter.
       2. Auto-detected codes from the prompt text itself when no explicit list
-         is supplied (e.g. "best korean thriller" → ["ko"]).
+         is supplied (e.g. "best korean thriller" -> ["ko"]).
       3. No filter — search the full catalogue when neither source yields codes.
     """
-    # Use explicit languages if provided; otherwise auto-detect from the prompt
     effective_langs = languages if languages else detect_languages_from_prompt(prompt)
+
+    if get_embedding_backend() == "lightweight":
+        return _lightweight_prompt_candidates(prompt, languages=effective_langs, limit=limit)
 
     query_vec = encode_query(prompt)
     candidates = retrieve_candidates(

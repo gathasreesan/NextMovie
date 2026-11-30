@@ -18,7 +18,7 @@ subprocess.run(["node", "--check", "web/app.js"], check=True)
 print("JavaScript syntax check: PASSED")
 
 emoji_pattern = re.compile(r"[\U00010000-\U0010ffff]")
-all_check_files = py_files + ["README.md", "requirements.txt", "Dockerfile", "web/index.html", "web/app.js"]
+all_check_files = py_files + ["README.md", "requirements.txt", "requirements-free.txt", "render.yaml", "web/index.html", "web/app.js"]
 for f in all_check_files:
     found = emoji_pattern.findall(open(f, encoding="utf-8").read())
     assert not found, f"Found emojis in {f}: {found}"

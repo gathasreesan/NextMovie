@@ -153,11 +153,15 @@ activemq-data/
 .env
 .envrc
 .venv
+.venv-1
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Local credentials & runtime auth state
+data/auth_credentials.json
 
 # Conda environments
 conda-meta/

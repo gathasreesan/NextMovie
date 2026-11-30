@@ -1,0 +1,158 @@
+/* =====================================================
+       1. STRICT MINIMAL AUTH SCREEN (GATE WITH PASSWORD)
+    ===================================================== */
+    .auth-gate-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background:
+        radial-gradient(circle at 50% 25%, rgba(229, 9, 20, 0.14) 0%, transparent 55%),
+        radial-gradient(circle at 80% 80%, rgba(212, 175, 55, 0.05) 0%, transparent 45%),
+        var(--bg);
+    }
+    .auth-minimal-card {
+      width: 100%;
+      max-width: 410px;
+      background: rgba(16, 18, 26, 0.94);
+      backdrop-filter: blur(32px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: var(--r-xl);
+      padding: 36px 32px 30px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.04);
+      text-align: center;
+    }
+    .brand-logo {
+      font-family: 'Outfit', sans-serif;
+      font-size: 1.85rem;
+      font-weight: 900;
+      letter-spacing: -0.03em;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: #fff;
+    }
+    .brand-logo .accent {
+      color: var(--accent);
+      background: linear-gradient(135deg, #ff2d3d, var(--accent));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .auth-subtitle {
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      margin-top: 5px;
+      margin-bottom: 22px;
+      letter-spacing: -0.01em;
+    }
+    .auth-tab-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+      padding: 3px;
+      margin-bottom: 20px;
+    }
+    .auth-tab-btn {
+      padding: 9px;
+      border-radius: calc(var(--r-md) - 2px);
+      background: transparent;
+      color: var(--text-muted);
+      font-weight: 700;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    .auth-tab-btn.active {
+      background: var(--surface-3);
+      color: #fff;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+    }
+    .auth-demo-shortcut {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+    .btn-demo-link {
+      background: transparent;
+      color: var(--gold);
+      font-weight: 700;
+      text-decoration: underline;
+      cursor: pointer;
+      display: inline-block;
+      margin-top: 4px;
+    }
+
+    /* =====================================================
+       2. POST-FIRST-LOGIN PREFERENCE SETUP WIZARD
+    ===================================================== */
+    .setup-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 30px 20px;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(229, 9, 20, 0.12) 0%, transparent 50%),
+        var(--bg);
+    }
+    .setup-card {
+      width: 100%;
+      max-width: 720px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-2xl);
+      padding: 36px 36px;
+      box-shadow: 0 30px 80px rgba(0,0,0,0.8);
+    }
+    .setup-step-indicator {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 24px;
+    }
+    .setup-step-pill {
+      flex: 1;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255,255,255,0.1);
+      transition: background 0.3s;
+    }
+    .setup-step-pill.active { background: var(--accent); }
+
+    .setup-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+      margin-bottom: 24px;
+      max-height: 300px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .setup-item {
+      padding: 12px 14px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      user-select: none;
+      transition: all var(--t) var(--ease);
+    }
+    .setup-item:hover {
+      background: var(--surface-3);
+      border-color: var(--border-hover);
+    }
+    .setup-item.selected {
+      background: var(--accent-muted);
+      border-color: var(--accent);
+      box-shadow: 0 0 12px var(--accent-glow);
+    }
+    .setup-item-title { font-size: 0.88rem; font-weight: 700; color: #fff; }
+    .setup-item-sub { font-size: 0.72rem; color: var(--text-muted); }

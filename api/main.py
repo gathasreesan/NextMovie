@@ -1,10 +1,12 @@
+import datetime
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Literal
 
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,9 +20,15 @@ from api.auth_store import (
     save_user_credentials,
     verify_user_credentials,
     user_has_password,
+    set_user_password,
+    create_session_token,
+    verify_session_token,
+    get_auth_storage_mode,
 )
-from ml.cinebuddy import chat_with_cinebuddy, extract_movie_overview
+from ml.cinebuddy import chat_with_cinebuddy, extract_movie_overview, enrich_release_status
 from ml.recommender import (
+    get_embedding_backend,
+    get_model,
     recommend_for_user,
     recommend_from_prompt,
     recommend_similar_to_movie,
@@ -41,15 +49,40 @@ TMDB_HEADERS = {
 }
 TMDB_BASE = "https://api.themoviedb.org/3"
 
-app = FastAPI(title="NextMovie API", version="2.1.0")
+app = FastAPI(title="NextMovie API", version="2.2.0")
+
+_raw_origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()] if _raw_origins != "*" else ["*"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=(_raw_origins != "*"),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+def _startup_checks():
+    if os.environ.get("PRELOAD_MODEL", "false").lower() == "true" and get_embedding_backend() == "local":
+        try:
+            get_model()
+        except Exception as e:
+            print(f"Model preload warning: {e}")
+
+
+def require_auth_user(target_user_id: str, authorization: str | None) -> dict:
+    """Verify Bearer session token and enforce ownership of `target_user_id`."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required. Please sign in.")
+    token = authorization.split(" ", 1)[1].strip()
+    claims = verify_session_token(token)
+    if not claims:
+        raise HTTPException(status_code=401, detail="Invalid or expired session. Please sign in again.")
+    if str(claims.get("sub")) != str(target_user_id):
+        raise HTTPException(status_code=403, detail="Access denied for this user profile.")
+    return claims
 
 
 # ── Pydantic Request Models ──────────────────────────────────────────────────
@@ -74,6 +107,12 @@ class MinimalAuthRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=32)
     password: str = Field(..., min_length=4, max_length=64)
     preferred_languages: list[str] = Field(default=[])
+
+
+class ChangePasswordRequest(BaseModel):
+    user_id: str
+    current_password: str
+    new_password: str = Field(..., min_length=4, max_length=64)
 
 
 class PreferencesSetupRequest(BaseModel):
@@ -103,13 +142,21 @@ class ChatPayload(BaseModel):
     message: str = Field(..., min_length=1)
     history: list[dict] = Field(default=[])
     preferred_languages: list[str] | None = None
+    seen_ids: list[int] = Field(default=[])
 
 
 # ── System Routes & Static Mounting ──────────────────────────────────────────
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "2.1.0", "platform": "NextMovie Recommendation & Decision Engine"}
+    return {
+        "status": "ok",
+        "version": "2.2.0",
+        "platform": "NextMovie Recommendation & Decision Engine",
+        "embedding_backend": get_embedding_backend(),
+        "auth_storage": get_auth_storage_mode(),
+        "tmdb_configured": bool(TMDB_TOKEN),
+    }
 
 
 @app.get("/")
@@ -146,10 +193,13 @@ def signup(payload: MinimalAuthRequest):
     user = resp.data[0]
     user_id = user["id"]
     save_user_credentials(user_id=user_id, username=username, password=payload.password)
+    access_token = create_session_token(user_id=user_id, username=user["username"])
 
     return {
         "user_id": user_id,
         "username": user["username"],
+        "access_token": access_token,
+        "token_type": "bearer",
         "is_demo": False,
         "preferred_languages": user.get("preferred_languages", []),
         "needs_onboarding": True,
@@ -176,16 +226,21 @@ def login(payload: MinimalAuthRequest):
         if not verify_user_credentials(username, payload.password):
             raise HTTPException(status_code=401, detail="Invalid password. Please check your credentials.")
     else:
-        # Pre-existing user without password sets password upon this login
+        if os.environ.get("ENV") == "production":
+            raise HTTPException(status_code=401, detail="Account credentials missing. Please contact support or recreate account.")
+        # Local dev legacy migration: pre-existing user without password sets password upon login
         save_user_credentials(user_id=user_id, username=username, password=payload.password)
 
     has_prefs = bool(user.get("preferred_languages"))
     has_taste = user.get("taste_embedding") is not None
     needs_onboarding = not (has_prefs and has_taste)
+    access_token = create_session_token(user_id=user_id, username=user["username"])
 
     return {
         "user_id": user_id,
         "username": user["username"],
+        "access_token": access_token,
+        "token_type": "bearer",
         "is_demo": False,
         "preferred_languages": user.get("preferred_languages", []),
         "needs_onboarding": needs_onboarding,
@@ -204,11 +259,40 @@ def demo_auth():
     }
 
 
+@app.post("/auth/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Allows authenticated user to update their password after verifying current credentials."""
+    require_auth_user(payload.user_id, authorization)
+    if len(payload.new_password) < 4:
+        raise HTTPException(status_code=422, detail="New password must be at least 4 characters long.")
+
+    resp = supabase.table("users").select("id, username").eq("id", payload.user_id).execute()
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    username = resp.data[0]["username"]
+
+    if user_has_password(username):
+        if not verify_user_credentials(username, payload.current_password):
+            raise HTTPException(status_code=401, detail="Current password is incorrect.")
+
+    set_user_password(payload.user_id, username, payload.new_password)
+    return {"status": "ok", "message": "Password updated successfully."}
+
+
 # ── Post-First-Login Preferences & Persistence ───────────────────────────────
 
 @app.post("/users/{user_id}/preferences")
-def save_user_preferences(user_id: str, payload: PreferencesSetupRequest):
+def save_user_preferences(
+    user_id: str,
+    payload: PreferencesSetupRequest,
+    authorization: str | None = Header(default=None),
+):
     """Persist post-login language and vibe preferences to the database, compute initial taste vector."""
+    require_auth_user(user_id, authorization)
     # 1. Update preferred languages in users table
     supabase.table("users").update({
         "preferred_languages": payload.preferred_languages,
@@ -225,7 +309,7 @@ def save_user_preferences(user_id: str, payload: PreferencesSetupRequest):
         valid_ids = {int(r["tmdb_id"]) for r in (valid_resp.data or []) if r.get("tmdb_id") is not None}
         if valid_ids:
             rows = [
-                {"user_id": user_id, "tmdb_id": mid, "action": "seed"}
+                {"user_id": user_id, "tmdb_id": mid, "action": "like"}
                 for mid in valid_ids
             ]
             supabase.table("user_interactions").insert(rows).execute()
@@ -254,6 +338,7 @@ def get_onboarding_movies(limit: int = Query(default=36, ge=6, le=60)):
     for m in resp.data or []:
         item = dict(m)
         item["overview"] = extract_movie_overview(item.get("metadata_soup"))
+        enrich_release_status(item)
         results.append(item)
     return {"count": len(results), "results": results}
 
@@ -261,13 +346,17 @@ def get_onboarding_movies(limit: int = Query(default=36, ge=6, le=60)):
 # ── Tinder-Style "Match With Your Film" Swipe Deck ───────────────────────────
 
 @app.get("/deck/candidates")
+@app.get("/movies/deck")
 def get_deck_candidates(
     user_id: str = Query(..., description="Active user ID"),
     limit: int = Query(default=20, ge=1, le=50),
+    authorization: str | None = Header(default=None),
 ):
     """Return a curated candidate deck for the Tinder-style swipe match mode.
     Excludes all movies previously swiped or saved by this user.
     """
+    if not user_id.startswith("demo"):
+        require_auth_user(user_id, authorization)
     # 1. Exclude previously interacted movies
     seen_ids = set()
     user_row = {}
@@ -366,7 +455,7 @@ def get_deck_candidates(
             format_tag = "FILM"
             hook = f"{lang_code} CINEMA · {pct}% MATCH"
 
-        deck.append({
+        deck_item = {
             "tmdb_id": int(c["tmdb_id"]),
             "title": c.get("title", ""),
             "original_language": c.get("original_language", "en"),
@@ -378,13 +467,19 @@ def get_deck_candidates(
             "match_pct": pct,
             "hook": hook,
             "format_tag": format_tag,
-        })
+        }
+        enrich_release_status(deck_item)
+        deck.append(deck_item)
 
-    return {"count": len(deck), "candidates": deck}
+    return {"count": len(deck), "candidates": deck, "results": deck}
 
 
 @app.post("/deck/swipe")
-def record_deck_swipe(payload: DeckSwipeRequest):
+@app.post("/movies/deck/swipe")
+def record_deck_swipe(
+    payload: DeckSwipeRequest,
+    authorization: str | None = Header(default=None),
+):
     """Record a rapid swipe action (approve/reject). Trains taste embeddings in real-time."""
     if payload.user_id.startswith("demo"):
         return {
@@ -394,6 +489,7 @@ def record_deck_swipe(payload: DeckSwipeRequest):
             "saved_to_watchlist": False,
             "taste_updated": True,
         }
+    require_auth_user(payload.user_id, authorization)
     try:
         # Map approve -> like, reject -> dislike for taste vector training
         vector_action = "like" if payload.action in ["approve", "like"] else "dislike"
@@ -411,9 +507,26 @@ def record_deck_swipe(payload: DeckSwipeRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/interactions")
+def record_interaction(
+    payload: InteractionRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Log user interactions (like, dislike, watchlist, click) and recompute taste embeddings."""
+    if payload.user_id.startswith("demo"):
+        return {"status": "ok", "user_id": payload.user_id, "tmdb_id": payload.tmdb_id, "action": payload.action}
+    require_auth_user(payload.user_id, authorization)
+    try:
+        res = log_interaction(payload.user_id, payload.tmdb_id, payload.action)
+        return {"status": "ok", "user_id": payload.user_id, "tmdb_id": payload.tmdb_id, "action": payload.action, "result": res}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ── Recommendation-First Guided Decision Assistant ──────────────────────────
 
 @app.post("/recommend/guided")
+@app.post("/guided-decision")
 def get_guided_recommendation(payload: GuidedDecisionRequest):
     """Actively guides confused or indecisive users to their perfect movie, series, or anime match in 3 steps."""
     lang_filter = None
@@ -453,6 +566,7 @@ def get_guided_recommendation(payload: GuidedDecisionRequest):
     for r in results:
         if not r.get("overview"):
             r["overview"] = extract_movie_overview(r.get("metadata_soup"))
+        enrich_release_status(r)
 
     if not results:
         raise HTTPException(status_code=404, detail="No matching titles found for this combination.")
@@ -476,6 +590,7 @@ def get_guided_recommendation(payload: GuidedDecisionRequest):
 
     return {
         "primary_match": primary,
+        "match": primary,
         "runners_up": runners_up,
         "rationale": rationale,
         "query_prompt": prompt,
@@ -486,6 +601,7 @@ def get_guided_recommendation(payload: GuidedDecisionRequest):
 # ── AI CineBuddy Conversational Chat ─────────────────────────────────────────
 
 @app.post("/chat")
+@app.post("/cinebuddy/chat")
 def chat_endpoint(payload: ChatPayload):
     """Conversational AI bot for cinema guidance, reviews, lore, and recommendations."""
     try:
@@ -494,6 +610,7 @@ def chat_endpoint(payload: ChatPayload):
             history=payload.history,
             user_id=payload.user_id,
             preferred_languages=payload.preferred_languages,
+            seen_ids=payload.seen_ids,
         )
         return res
     except Exception as e:
@@ -513,6 +630,7 @@ def get_prompt_recommendations(payload: PromptRequest):
         for r in results:
             if not r.get("overview"):
                 r["overview"] = extract_movie_overview(r.get("metadata_soup"))
+            enrich_release_status(r)
         return {"query": payload.query, "count": len(results), "results": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -530,26 +648,35 @@ def get_similar_recommendations(
         for r in results:
             if not r.get("overview"):
                 r["overview"] = extract_movie_overview(r.get("metadata_soup"))
+            enrich_release_status(r)
         return {"tmdb_id": tmdb_id, "count": len(results), "results": results}
     except ValueError as e:
         try:
-            resp = requests.get(f"{TMDB_BASE}/movie/{tmdb_id}/recommendations", headers=TMDB_HEADERS, timeout=8)
+            is_tv = tmdb_id >= 100_000_000
+            real_id = tmdb_id - 100_000_000 if is_tv else tmdb_id
+            endpoint = f"{TMDB_BASE}/tv/{real_id}/recommendations" if is_tv else f"{TMDB_BASE}/movie/{real_id}/recommendations"
+            resp = requests.get(endpoint, headers=TMDB_HEADERS, timeout=8)
             if resp.status_code == 200:
                 raw = resp.json().get("results", [])[:limit]
-                fallback = [
-                    {
-                        "tmdb_id": m["id"],
-                        "title": m.get("title", ""),
+                fallback = []
+                for m in raw:
+                    if not m.get("poster_path"):
+                        continue
+                    item_is_tv = is_tv or m.get("media_type") == "tv"
+                    stored_id = (100_000_000 + m["id"]) if (item_is_tv and m["id"] < 100_000_000) else m["id"]
+                    item = {
+                        "tmdb_id": stored_id,
+                        "title": m.get("name") if item_is_tv else (m.get("title") or m.get("original_title") or ""),
                         "original_language": m.get("original_language", "en"),
-                        "release_date": m.get("release_date") or None,
+                        "release_date": (m.get("first_air_date") if item_is_tv else m.get("release_date")) or None,
                         "vote_average": float(m.get("vote_average", 0.0)),
                         "popularity": float(m.get("popularity", 0.0)),
                         "poster_path": m.get("poster_path"),
                         "overview": m.get("overview", ""),
-                        "genres": [],
+                        "genres": ["TV Series"] if item_is_tv else [],
                     }
-                    for m in raw if m.get("poster_path")
-                ]
+                    enrich_release_status(item)
+                    fallback.append(item)
                 return {"tmdb_id": tmdb_id, "count": len(fallback), "results": fallback}
         except Exception:
             pass
@@ -563,7 +690,9 @@ def get_user_recommendations(
     user_id: str,
     limit: int = Query(default=10, ge=1, le=50),
     exclude_interacted: bool = Query(default=True),
+    authorization: str | None = Header(default=None),
 ):
+    require_auth_user(user_id, authorization)
     try:
         results = recommend_for_user(
             user_id=user_id,
@@ -573,6 +702,7 @@ def get_user_recommendations(
         for r in results:
             if not r.get("overview"):
                 r["overview"] = extract_movie_overview(r.get("metadata_soup"))
+            enrich_release_status(r)
         return {"user_id": user_id, "count": len(results), "results": results}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -583,8 +713,12 @@ def get_user_recommendations(
 # ── Secondary Exploration & Watchlist ────────────────────────────────────────
 
 @app.get("/users/{user_id}/watchlist")
-def get_user_watchlist(user_id: str):
+def get_user_watchlist(
+    user_id: str,
+    authorization: str | None = Header(default=None),
+):
     """Return all movies the user saved or liked with metadata for sorting."""
+    require_auth_user(user_id, authorization)
     inter_resp = (
         supabase.table("user_interactions")
         .select("tmdb_id, action, created_at")
@@ -617,6 +751,7 @@ def get_user_watchlist(user_id: str):
         meta = latest_by_id.get(mid, {})
         enriched = dict(m)
         enriched["overview"] = extract_movie_overview(enriched.get("metadata_soup"))
+        enrich_release_status(enriched)
         enriched["saved_action"] = meta.get("action", "watchlist")
         enriched["saved_at"] = meta.get("created_at")
         results.append(enriched)
@@ -626,8 +761,14 @@ def get_user_watchlist(user_id: str):
 
 
 @app.delete("/users/{user_id}/interactions/{tmdb_id}")
-def remove_user_interaction(user_id: str, tmdb_id: int):
+@app.delete("/interactions/{user_id}/{tmdb_id}")
+def remove_user_interaction(
+    user_id: str,
+    tmdb_id: int,
+    authorization: str | None = Header(default=None),
+):
     """Remove saved/liked interactions for a movie so users can unpin or reset."""
+    require_auth_user(user_id, authorization)
     supabase.table("user_interactions").delete().eq("user_id", user_id).eq("tmdb_id", tmdb_id).execute()
     recompute_taste_embedding(user_id)
     return {"user_id": user_id, "tmdb_id": tmdb_id, "removed": True}
@@ -678,16 +819,24 @@ def browse_movies(
     if format_type and format_type.lower() != "all":
         ft = format_type.lower()
         if ft in ["series", "tv"]:
-            q = q.contains("genres", ["TV Series"])
+            q = q.gte("tmdb_id", 100_000_000)
         elif ft == "anime":
-            q = q.contains("genres", ["Anime"])
+            q = q.overlaps("genres", ["Anime"])
         elif ft in ["kdrama", "k-drama"]:
-            q = q.contains("genres", ["K-Drama"])
+            q = q.overlaps("genres", ["K-Drama"])
         elif ft == "movie":
             q = q.lt("tmdb_id", 100_000_000)
 
     if genre and genre.upper() != "ALL":
-        q = q.contains("genres", [genre])
+        gl = genre.lower()
+        if gl in ["science fiction", "sci-fi"]:
+            q = q.overlaps("genres", ["Science Fiction", "Sci-Fi & Fantasy", "Sci-Fi"])
+        elif gl in ["animation", "anime"]:
+            q = q.overlaps("genres", ["Animation", "Anime"])
+        elif gl in ["action", "action & adventure"]:
+            q = q.overlaps("genres", ["Action", "Action & Adventure"])
+        else:
+            q = q.contains("genres", [genre])
 
     if min_rating is not None and min_rating > 0:
         q = q.gte("vote_average", min_rating)
@@ -699,13 +848,14 @@ def browse_movies(
 
     desc = sort_by != "title"
     offset = (page - 1) * limit
-    q = q.order(sort_by, desc=desc).range(offset, offset + limit - 1)
+    q = q.order(sort_by, desc=desc, nullsfirst=False).range(offset, offset + limit - 1)
 
     resp = q.execute()
     results = []
     for m in resp.data or []:
         item = dict(m)
         item["overview"] = extract_movie_overview(item.get("metadata_soup"))
+        enrich_release_status(item)
         results.append(item)
 
     return {
@@ -717,6 +867,7 @@ def browse_movies(
 
 
 @app.get("/movies/details/{tmdb_id}")
+@app.get("/movies/{tmdb_id}")
 def get_movie_details(tmdb_id: int):
     """Get rich title dossier for movie, series, or anime, including synopsis, cast, and trailer preview."""
     local = (
@@ -751,12 +902,27 @@ def get_movie_details(tmdb_id: int):
                     movie_data["original_language"] = t_data.get("original_language", "en")
                     movie_data["release_date"] = t_data.get("first_air_date") if is_tv else t_data.get("release_date")
                     movie_data["vote_average"] = float(t_data.get("vote_average", 0.0))
-                    movie_data["genres"] = [g["name"] for g in t_data.get("genres", [])]
+                    movie_data["popularity"] = float(t_data.get("popularity", 0.0))
                     movie_data["poster_path"] = t_data.get("poster_path")
+
+                # Always extract and enrich genres from TMDb
+                tmdb_genres = [g["name"] for g in t_data.get("genres", []) if isinstance(g, dict) and g.get("name")]
+                existing_genres = movie_data.get("genres") or []
+                if isinstance(existing_genres, str):
+                    existing_genres = [x.strip() for x in existing_genres.split(",") if x.strip()]
+                
+                format_tags = [t for t in existing_genres if t in ["TV Series", "Anime", "K-Drama"]]
+                combined = format_tags + [g for g in tmdb_genres if g not in format_tags]
+                if combined:
+                    movie_data["genres"] = combined
+                elif existing_genres:
+                    movie_data["genres"] = existing_genres
 
                 if not movie_data.get("overview"):
                     movie_data["overview"] = t_data.get("overview", "")
 
+                # Release status and runtime
+                movie_data["status"] = (t_data.get("status") or "").strip()
                 movie_data["backdrop_path"] = t_data.get("backdrop_path")
                 movie_data["tagline"] = t_data.get("tagline")
                 movie_data["runtime"] = t_data.get("episode_run_time", [None])[0] if is_tv else t_data.get("runtime")
@@ -802,7 +968,49 @@ def get_movie_details(tmdb_id: int):
         except Exception:
             pass
 
+    # Ensure genres list is populated from metadata_soup if empty
+    if not movie_data.get("genres"):
+        soup = movie_data.get("metadata_soup") or ""
+        match = re.search(r"Genres:\s*([^.\n]+)", soup)
+        if match:
+            movie_data["genres"] = [x.strip() for x in match.group(1).split(",") if x.strip()]
+        else:
+            movie_data["genres"] = ["Cinema"]
+
     if not movie_data:
         raise HTTPException(status_code=404, detail="Title not found")
+
+    # Enrich release status and exact release date
+    rel_date_str = (movie_data.get("release_date") or "").strip()
+    status_str = (movie_data.get("status") or "").strip()
+    is_future = False
+    formatted_date = ""
+
+    if rel_date_str:
+        try:
+            dt = datetime.datetime.strptime(rel_date_str[:10], "%Y-%m-%d").date()
+            is_future = dt > datetime.date.today()
+            formatted_date = dt.strftime("%B %d, %Y")
+        except Exception:
+            formatted_date = rel_date_str
+
+    unreleased_statuses = ["in production", "post production", "planned", "rumored", "upcoming", "pilot"]
+    is_explicitly_unreleased = status_str.lower() in unreleased_statuses
+    is_unreleased = is_future or is_explicitly_unreleased
+
+    if is_unreleased:
+        movie_data["is_released"] = False
+        movie_data["release_badge"] = "Upcoming"
+        movie_data["release_detail"] = f"Releasing on {formatted_date}" if formatted_date else (status_str or "Release date to be announced")
+    elif rel_date_str:
+        movie_data["is_released"] = True
+        movie_data["release_badge"] = "Released"
+        movie_data["release_detail"] = f"Released on {formatted_date}" if formatted_date else f"Released ({rel_date_str[:4]})"
+    else:
+        movie_data["is_released"] = None
+        movie_data["release_badge"] = "Status Unknown"
+        movie_data["release_detail"] = "Release details unavailable"
+
+    movie_data["formatted_release_date"] = formatted_date or rel_date_str
 
     return movie_data

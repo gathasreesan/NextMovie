@@ -4,29 +4,67 @@ import os
 import re
 from pathlib import Path
 
+import numpy as np
+import requests
 from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer
 from supabase import create_client
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
-supabase = create_client(
-    os.environ["SUPABASE_URL"],
-    os.environ["SUPABASE_SERVICE_KEY"],
-)
+_SUPABASE_URL = os.environ.get("SUPABASE_URL")
+_SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY")
+if not _SUPABASE_URL or not _SUPABASE_KEY:
+    raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_KEY environment variables.")
 
-_model: SentenceTransformer | None = None
+supabase = create_client(_SUPABASE_URL, _SUPABASE_KEY)
+
+_model = None
+EMBEDDING_BACKEND = os.environ.get("EMBEDDING_BACKEND", "auto").strip().lower()
+HF_API_TOKEN = os.environ.get("HF_API_TOKEN") or os.environ.get("HF_TOKEN") or ""
+HF_INFERENCE_URL = "https://router.huggingface.co/hf-inference/models/BAAI/bge-m3/pipeline/feature-extraction"
 
 
-def get_model() -> SentenceTransformer:
+def get_embedding_backend() -> str:
+    if EMBEDDING_BACKEND == "hf_api":
+        return "hf_api"
+    if EMBEDDING_BACKEND == "local":
+        return "local"
+    # In auto mode, prefer hf_api if token is explicitly provided for low-RAM hosting
+    return "hf_api" if HF_API_TOKEN else "local"
+
+
+def get_model():
     global _model
     if _model is None:
+        from sentence_transformers import SentenceTransformer
         _model = SentenceTransformer("BAAI/bge-m3")
     return _model
 
 
+def _encode_via_hf_api(text: str) -> list[float]:
+    resp = requests.post(
+        HF_INFERENCE_URL,
+        headers={"Authorization": f"Bearer {HF_API_TOKEN}"},
+        json={"inputs": text, "options": {"wait_for_model": True}},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    vec = np.array(data[0] if isinstance(data, list) and data and isinstance(data[0], list) else data, dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 0:
+        vec = vec / norm
+    return vec.tolist()
+
+
 def encode_query(text: str) -> list[float]:
+    if get_embedding_backend() == "hf_api":
+        try:
+            return _encode_via_hf_api(text)
+        except Exception as e:
+            if EMBEDDING_BACKEND == "hf_api":
+                raise RuntimeError(f"Hugging Face Inference API embedding failed: {e}")
     vec = get_model().encode([text], normalize_embeddings=True)[0]
     return vec.tolist()
 

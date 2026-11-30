@@ -1,6 +1,7 @@
 import argparse
 import os
 from pathlib import Path
+import requests
 
 import numpy as np
 from dotenv import load_dotenv
@@ -14,6 +15,13 @@ supabase = create_client(
     os.environ["SUPABASE_SERVICE_KEY"],
 )
 
+TMDB_TOKEN = os.environ.get("TMDB_READ_ACCESS_TOKEN", "")
+TMDB_HEADERS = {
+    "Authorization": f"Bearer {TMDB_TOKEN}",
+    "accept": "application/json",
+}
+TMDB_BASE = "https://api.themoviedb.org/3"
+
 ACTION_WEIGHTS: dict[str, float] = {
     "like": 1.0,
     "seed": 1.0,
@@ -22,6 +30,51 @@ ACTION_WEIGHTS: dict[str, float] = {
     "click": 0.25,
     "dislike": -0.8,
 }
+
+
+def ensure_movie_exists(tmdb_id: int) -> bool:
+    """Ensure a movie exists in the database before logging interactions, preventing foreign key errors."""
+    try:
+        exists = (
+            supabase.table("movies")
+            .select("tmdb_id")
+            .eq("tmdb_id", tmdb_id)
+            .execute()
+        ).data
+        if exists:
+            return True
+        if not TMDB_TOKEN:
+            return False
+
+        is_tv = tmdb_id >= 100_000_000
+        real_id = tmdb_id - 100_000_000 if is_tv else tmdb_id
+        endpoint = f"{TMDB_BASE}/tv/{real_id}" if is_tv else f"{TMDB_BASE}/movie/{real_id}"
+        resp = requests.get(endpoint, headers=TMDB_HEADERS, timeout=6)
+        if resp.status_code != 200:
+            return False
+
+        d = resp.json()
+        title = d.get("name") if is_tv else (d.get("title") or d.get("original_title") or "Unknown Title")
+        genres = [g["name"] for g in d.get("genres", []) if isinstance(g, dict) and g.get("name")]
+        if is_tv and "TV Series" not in genres:
+            genres.insert(0, "TV Series")
+
+        soup = f"{title}. {d.get('overview', '')}. Genres: {', '.join(genres)}"
+        supabase.table("movies").upsert({
+            "tmdb_id": tmdb_id,
+            "title": title,
+            "original_language": d.get("original_language", "en"),
+            "release_date": d.get("first_air_date") if is_tv else d.get("release_date"),
+            "vote_average": float(d.get("vote_average", 0.0)),
+            "popularity": float(d.get("popularity", 0.0)),
+            "genres": genres,
+            "poster_path": d.get("poster_path"),
+            "metadata_soup": soup,
+        }).execute()
+        return True
+    except Exception as e:
+        print(f"ensure_movie_exists warning: {e}")
+        return False
 
 
 def _parse_embedding(raw: object) -> np.ndarray | None:
@@ -43,6 +96,8 @@ def log_interaction(user_id: str, tmdb_id: int, action: str) -> dict:
     """Insert a user interaction and refresh the user's `taste_embedding`."""
     if action not in ACTION_WEIGHTS:
         raise ValueError(f"Invalid action '{action}'. Expected one of {list(ACTION_WEIGHTS)}.")
+
+    ensure_movie_exists(tmdb_id)
 
     inserted = (
         supabase.table("user_interactions")

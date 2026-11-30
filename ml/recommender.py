@@ -20,25 +20,29 @@ if not _SUPABASE_URL or not _SUPABASE_KEY:
 supabase = create_client(_SUPABASE_URL, _SUPABASE_KEY)
 
 _model = None
-EMBEDDING_BACKEND = os.environ.get("EMBEDDING_BACKEND", "auto").strip().lower()
+_HF_API_DISABLED = False
+EMBEDDING_BACKEND = os.environ.get("EMBEDDING_BACKEND", "local").strip().lower()
 HF_API_TOKEN = os.environ.get("HF_API_TOKEN") or os.environ.get("HF_TOKEN") or ""
 HF_INFERENCE_URL = "https://router.huggingface.co/hf-inference/models/BAAI/bge-m3/pipeline/feature-extraction"
 
 
 def get_embedding_backend() -> str:
-    if EMBEDDING_BACKEND == "hf_api":
+    if EMBEDDING_BACKEND == "hf_api" and HF_API_TOKEN and not _HF_API_DISABLED:
         return "hf_api"
-    if EMBEDDING_BACKEND == "local":
-        return "local"
-    # In auto mode, prefer hf_api if token is explicitly provided for low-RAM hosting
-    return "hf_api" if HF_API_TOKEN else "local"
+    if EMBEDDING_BACKEND == "auto" and HF_API_TOKEN and not _HF_API_DISABLED:
+        return "hf_api"
+    return "local"
 
 
 def get_model():
     global _model
     if _model is None:
         from sentence_transformers import SentenceTransformer
-        _model = SentenceTransformer("BAAI/bge-m3")
+        try:
+            # Prefer local cache to skip multiple Hugging Face Hub HTTP HEAD requests on cold start
+            _model = SentenceTransformer("BAAI/bge-m3", local_files_only=True)
+        except Exception:
+            _model = SentenceTransformer("BAAI/bge-m3")
     return _model
 
 
@@ -47,7 +51,7 @@ def _encode_via_hf_api(text: str) -> list[float]:
         HF_INFERENCE_URL,
         headers={"Authorization": f"Bearer {HF_API_TOKEN}"},
         json={"inputs": text, "options": {"wait_for_model": True}},
-        timeout=20,
+        timeout=8,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -59,13 +63,16 @@ def _encode_via_hf_api(text: str) -> list[float]:
 
 
 def encode_query(text: str) -> list[float]:
+    global _HF_API_DISABLED
     if get_embedding_backend() == "hf_api":
         try:
             return _encode_via_hf_api(text)
         except Exception as e:
             if EMBEDDING_BACKEND == "hf_api":
                 raise RuntimeError(f"Hugging Face Inference API embedding failed: {e}")
-    vec = get_model().encode([text], normalize_embeddings=True)[0]
+            # Disable failing remote endpoint for remainder of process lifecycle in auto mode
+            _HF_API_DISABLED = True
+    vec = get_model().encode([text], normalize_embeddings=True, show_progress_bar=False)[0]
     return vec.tolist()
 
 

@@ -1,7 +1,8 @@
 import json
+import os
 import requests
 
-API_BASE = "http://127.0.0.1:8000"
+API_BASE = os.environ.get("API_BASE", "http://127.0.0.1:8000")
 
 print("--- 1. Testing Movie Details & Release Status ---")
 # The Matrix (tmdb_id: 603)

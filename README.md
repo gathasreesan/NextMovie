@@ -263,7 +263,7 @@ ENV=production
 ```
 
 Optional deployment tuning variables:
-- `EMBEDDING_BACKEND`: Set to `hf_api` (or set `HF_API_TOKEN`) to compute query embeddings via Hugging Face Inference API (~80 MB RAM, ideal for 512 MB tiers like Render Free or Railway Starter). Set to `local` on hosts with 4 GB+ RAM (such as Hugging Face Spaces Docker with 16 GB RAM).
+- `EMBEDDING_BACKEND`: Defaults to `local` (runs `BAAI/bge-m3` locally; ideal for Hugging Face Spaces Docker 16 GB free RAM or 4 GB+ hosts). Set to `hf_api` with `HF_API_TOKEN` to use Hugging Face Inference Providers remotely (~80 MB RAM, requires active HF Inference credits).
 - `HF_API_TOKEN`: Hugging Face Access Token used when `EMBEDDING_BACKEND=hf_api` or `auto`.
 - `ALLOWED_ORIGINS`: Comma-separated allowed origins (for example `https://your-app.com`). Defaults to `*`.
 - `PRELOAD_MODEL`: Set to `true` on high-RAM hosts to warm up `BAAI/bge-m3` during server startup.

@@ -67,7 +67,7 @@ app.add_middleware(
 def _startup_checks():
     if os.environ.get("PRELOAD_MODEL", "false").lower() == "true" and get_embedding_backend() == "local":
         try:
-            get_model()
+            get_model().encode(["warmup"], normalize_embeddings=True, show_progress_bar=False)
         except Exception as e:
             print(f"Model preload warning: {e}")
 

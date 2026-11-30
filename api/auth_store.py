@@ -208,4 +208,8 @@ def set_user_password(user_id: str, username: str, password: str):
 
 
 def get_auth_storage_mode() -> str:
-    return "supabase" if _db_supports_password_columns() else "local_json_fallback"
+    if _DB_AUTH_SUPPORTED is True:
+        return "supabase"
+    if _DB_AUTH_SUPPORTED is False:
+        return "local_json_fallback"
+    return "lazy_init"

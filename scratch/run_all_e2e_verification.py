@@ -24,22 +24,32 @@ for f in all_check_files:
     assert not found, f"Found emojis in {f}: {found}"
 print("Zero-emoji check: PASSED")
 
-print("\n=== STEP 2: Starting Uvicorn in-process for E2E Tests ===")
+TEST_PORT = "8012"
+TEST_BASE = f"http://127.0.0.1:{TEST_PORT}"
+
+print(f"\n=== STEP 2: Starting fresh Uvicorn on port {TEST_PORT} for E2E Tests ===")
+env = os.environ.copy()
+env["PRELOAD_MODEL"] = "true"
+env["PYTHONUNBUFFERED"] = "1"
+env["API_BASE"] = TEST_BASE
+log_f = open("scratch/uvicorn_test.log", "w", encoding="utf-8")
 proc = subprocess.Popen(
-    [PYTHON_EXE, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8000"],
-    stdout=subprocess.PIPE,
+    [PYTHON_EXE, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", TEST_PORT],
+    stdout=log_f,
     stderr=subprocess.STDOUT,
     text=True,
+    env=env,
 )
 
 try:
     ready = False
-    for _ in range(45):
+    for _ in range(60):
         if proc.poll() is not None:
-            out, _ = proc.communicate()
-            raise RuntimeError(f"Uvicorn exited early ({proc.returncode}):\n{out}")
+            log_f.flush()
+            log_text = open("scratch/uvicorn_test.log", encoding="utf-8", errors="ignore").read()
+            raise RuntimeError(f"Uvicorn exited early ({proc.returncode}):\n{log_text}")
         try:
-            r = requests.get("http://127.0.0.1:8000/health", timeout=2)
+            r = requests.get(f"{TEST_BASE}/health", timeout=2)
             if r.status_code == 200:
                 print("Health check:", r.json())
                 ready = True
@@ -48,7 +58,9 @@ try:
             time.sleep(1)
 
     if not ready:
-        raise RuntimeError("Uvicorn did not become ready on port 8000 within 45s")
+        log_f.flush()
+        log_text = open("scratch/uvicorn_test.log", encoding="utf-8", errors="ignore").read()
+        raise RuntimeError(f"Uvicorn did not become ready on port {TEST_PORT} within 60s:\n{log_text}")
 
     for script in [
         "scratch/test_debug_fixes.py",
@@ -56,7 +68,7 @@ try:
         "scratch/test_all_user_personas.py",
     ]:
         print(f"\n>>> Running {script} ...")
-        subprocess.run([PYTHON_EXE, script], check=True)
+        subprocess.run([PYTHON_EXE, script], check=True, env=env)
 
 finally:
     proc.terminate()
@@ -64,5 +76,6 @@ finally:
         proc.wait(timeout=5)
     except Exception:
         proc.kill()
+    log_f.close()
 
 print("\n=== ALL E2E & DEPLOYMENT READINESS CHECKS PASSED! ===")

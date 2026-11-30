@@ -1,7 +1,8 @@
+import os
 import uuid
 import requests
 
-API_BASE = "http://127.0.0.1:8000"
+API_BASE = os.environ.get("API_BASE", "http://127.0.0.1:8000")
 
 print("=== 1. Static Frontend Assets & Double CSS Check ===")
 for asset in ["index.html", "app.js", "css/base.css", "css/auth.css", "css/layout.css", "css/components.css"]:

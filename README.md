@@ -67,6 +67,7 @@ NextMovie/
 │   └── cinebuddy.py               # Conversational AI guide with session de-duplication, format ranking, and release tracking
 │
 ├── ingestion/                     # Data fetching and database population
+│   ├── auto_sync.py               # Automated 12-hour TMDB sync, embedding pass, and Render warm ping
 │   ├── expand_catalog.py          # Multi-format catalog expansion (Anime, K-dramas, Web Series, Regional Cinema)
 │   ├── daily_sync.py              # Daily automated pipeline to ingest new TMDb titles
 │   ├── backfill.py                # Initial catalog seeding script
@@ -111,6 +112,7 @@ NextMovie/
 - `ml/cinebuddy.py`: The brain of the CineBuddy conversational guide. It tracks previously recommended IDs to prevent duplicates, identifies user cravings and follow-up requests ("another one", "something else"), filters by format (films, series, anime, K-dramas), and enriches each title with release status and exact dates.
 
 #### Data Ingestion (`ingestion/`)
+- `ingestion/auto_sync.py`: Scheduled pipeline run via GitHub Actions every 12 hours (`.github/workflows/auto-update-movies.yml`) to pull newly released, upcoming, trending, and now-playing movies from TMDb, generate `BAAI/bge-m3` embeddings in batches of 32, and warm-ping the live Render deployment.
 - `ingestion/expand_catalog.py`: Connects to TMDb to ingest high-volume anime, K-dramas, Indian series, and global cinema with unique ID offsets, and triggers BGE-M3 vector generation.
 - `ingestion/daily_sync.py`: Connects to TMDb to pull the latest releases, generates metadata text soups, encodes them into vectors, and saves them to the Supabase database.
 - `ingestion/backfill.py` & `ingestion/backfill_rich_languages.py`: Seeds the database with thousands of popular, high-rated movies across English, Malayalam, Tamil, Telugu, Hindi, Korean, and Japanese.

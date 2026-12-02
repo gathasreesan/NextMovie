@@ -351,12 +351,8 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
         if (nameEl) nameEl.textContent = "Guest Preview";
         const subEl = document.getElementById("sidebarUserSub");
         if (subEl) subEl.textContent = "Demo Session";
-        const topName = document.getElementById("topUsername");
-        if (topName) topName.textContent = "Guest";
         const av1 = document.getElementById("sidebarAvatar");
         if (av1) av1.textContent = "G";
-        const av2 = document.getElementById("topAvatar");
-        if (av2) av2.textContent = "G";
 
         showTopView("appShell");
         initSidebarState();
@@ -381,13 +377,9 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
         if (nameEl) nameEl.textContent = currentUser.username;
         const subEl = document.getElementById("sidebarUserSub");
         if (subEl) subEl.textContent = "Taste Profile Active";
-        const topName = document.getElementById("topUsername");
-        if (topName) topName.textContent = currentUser.username;
         const initial = currentUser.username.charAt(0).toUpperCase();
         const av1 = document.getElementById("sidebarAvatar");
         if (av1) av1.textContent = initial;
-        const av2 = document.getElementById("topAvatar");
-        if (av2) av2.textContent = initial;
 
         showTopView("appShell");
         initSidebarState();

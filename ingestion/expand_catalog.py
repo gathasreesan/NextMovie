@@ -71,10 +71,10 @@ def expand_all_catalogs():
             "extra_tags": ["Anime", "TV Series"],
             "pages": 12, # ~240 titles
         },
-        # Korean Dramas & Asian Dramas (K-Dramas)
+        # Korean Dramas & Asian Dramas (Scripted K-Dramas, excluding Reality/Talk/News variety)
         {
             "name": "K-Dramas (Top Voted & Popular)",
-            "params": {"with_original_language": "ko", "vote_count.gte": 15},
+            "params": {"with_original_language": "ko", "without_genres": "10764,10767,10763", "vote_count.gte": 15},
             "extra_tags": ["K-Drama", "TV Series"],
             "pages": 12, # ~240 titles
         },

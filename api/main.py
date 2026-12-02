@@ -2,10 +2,13 @@ import datetime
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Literal
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
@@ -48,6 +51,21 @@ TMDB_HEADERS = {
     "accept": "application/json",
 }
 TMDB_BASE = "https://api.themoviedb.org/3"
+
+# Connection-pooled TMDb HTTP session with automatic transient-reset retries
+_tmdb_session = requests.Session()
+_tmdb_retry = Retry(
+    total=2,
+    backoff_factor=0.35,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"],
+)
+_tmdb_session.mount("https://", HTTPAdapter(max_retries=_tmdb_retry, pool_connections=10, pool_maxsize=20))
+
+# In-memory TTL cache for enriched /movies/details/{tmdb_id} responses
+_DETAILS_CACHE: dict[int, tuple[float, dict]] = {}
+_DETAILS_TTL_SECONDS = 1800
+_DETAILS_CACHE_MAX = 500
 
 app = FastAPI(title="NextMovie API", version="2.2.0")
 
@@ -555,7 +573,11 @@ def get_guided_recommendation(payload: GuidedDecisionRequest):
             if matched:
                 results = matched
         elif fmt in ["kdrama", "k-drama"]:
-            matched = [r for r in results if "K-Drama" in (r.get("genres") or [])]
+            matched = [
+                r for r in results
+                if "K-Drama" in (r.get("genres") or [])
+                and not (set(r.get("genres") or []) & {"Reality", "Talk", "News"})
+            ]
             if matched:
                 results = matched
         elif fmt == "movie":
@@ -655,7 +677,7 @@ def get_similar_recommendations(
             is_tv = tmdb_id >= 100_000_000
             real_id = tmdb_id - 100_000_000 if is_tv else tmdb_id
             endpoint = f"{TMDB_BASE}/tv/{real_id}/recommendations" if is_tv else f"{TMDB_BASE}/movie/{real_id}/recommendations"
-            resp = requests.get(endpoint, headers=TMDB_HEADERS, timeout=8)
+            resp = _tmdb_session.get(endpoint, headers=TMDB_HEADERS, timeout=8)
             if resp.status_code == 200:
                 raw = resp.json().get("results", [])[:limit]
                 fallback = []
@@ -823,7 +845,7 @@ def browse_movies(
         elif ft == "anime":
             q = q.overlaps("genres", ["Anime"])
         elif ft in ["kdrama", "k-drama"]:
-            q = q.overlaps("genres", ["K-Drama"])
+            q = q.overlaps("genres", ["K-Drama"]).eq("original_language", "ko")
         elif ft == "movie":
             q = q.lt("tmdb_id", 100_000_000)
 
@@ -870,6 +892,11 @@ def browse_movies(
 @app.get("/movies/{tmdb_id}")
 def get_movie_details(tmdb_id: int):
     """Get rich title dossier for movie, series, or anime, including synopsis, cast, and trailer preview."""
+    now_ts = time.time()
+    cached = _DETAILS_CACHE.get(tmdb_id)
+    if cached and (now_ts - cached[0]) < _DETAILS_TTL_SECONDS:
+        return cached[1]
+
     local = (
         supabase.table("movies")
         .select("tmdb_id, title, original_language, release_date, vote_average, popularity, genres, poster_path, metadata_soup")
@@ -882,19 +909,21 @@ def get_movie_details(tmdb_id: int):
         movie_data = dict(local[0])
         movie_data["overview"] = extract_movie_overview(movie_data.get("metadata_soup"))
 
+    tmdb_enriched = False
     if TMDB_TOKEN:
         try:
             is_tv = tmdb_id >= 100_000_000
             real_id = tmdb_id - 100_000_000 if is_tv else tmdb_id
             endpoint = f"{TMDB_BASE}/tv/{real_id}" if is_tv else f"{TMDB_BASE}/movie/{real_id}"
 
-            r = requests.get(
+            r = _tmdb_session.get(
                 endpoint,
                 headers=TMDB_HEADERS,
-                params={"append_to_response": "credits,videos,similar,watch/providers"},
+                params={"append_to_response": "credits,videos,watch/providers"},
                 timeout=8,
             )
             if r.status_code == 200:
+                tmdb_enriched = True
                 t_data = r.json()
                 if not movie_data.get("title"):
                     movie_data["title"] = t_data.get("name") if is_tv else (t_data.get("title") or t_data.get("original_title"))
@@ -1011,6 +1040,13 @@ def get_movie_details(tmdb_id: int):
         movie_data["release_badge"] = "Status Unknown"
         movie_data["release_detail"] = "Release details unavailable"
 
+    movie_data.setdefault("watch_providers", [])
+    movie_data.setdefault("trailer_key", None)
     movie_data["formatted_release_date"] = formatted_date or rel_date_str
+
+    if tmdb_enriched:
+        if len(_DETAILS_CACHE) >= _DETAILS_CACHE_MAX:
+            _DETAILS_CACHE.clear()
+        _DETAILS_CACHE[tmdb_id] = (now_ts, movie_data)
 
     return movie_data

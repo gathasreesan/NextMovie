@@ -3,6 +3,8 @@ import re
 import random
 import datetime
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -21,6 +23,15 @@ TMDB_HEADERS = {
     "accept": "application/json",
 }
 TMDB_BASE = "https://api.themoviedb.org/3"
+
+_cinebuddy_session = requests.Session()
+_cinebuddy_retry = Retry(
+    total=2,
+    backoff_factor=0.35,
+    status_forcelist=[429, 500, 502, 503, 504],
+    allowed_methods=["GET"],
+)
+_cinebuddy_session.mount("https://", HTTPAdapter(max_retries=_cinebuddy_retry, pool_connections=6, pool_maxsize=12))
 
 # Cinema Trivia & Jokes
 MOVIE_JOKES = [
@@ -113,7 +124,7 @@ def search_tmdb_movies(query: str, lang: str | None = None, limit: int = 8) -> l
         params = {"query": query, "include_adult": "false", "page": 1}
         if lang:
             params["language"] = lang
-        resp = requests.get(f"{TMDB_BASE}/search/multi", headers=TMDB_HEADERS, params=params, timeout=8)
+        resp = _cinebuddy_session.get(f"{TMDB_BASE}/search/multi", headers=TMDB_HEADERS, params=params, timeout=8)
         if resp.status_code != 200:
             return []
         results = resp.json().get("results", [])
@@ -380,6 +391,10 @@ def chat_with_cinebuddy(
             1 if m.get("original_language") == "ja" else 0
         ), reverse=True)
     elif is_kdrama:
+        fresh_candidates = [
+            m for m in fresh_candidates
+            if not (set(m.get("genres") or []) & {"Reality", "Talk", "News"})
+        ] or fresh_candidates
         fresh_candidates.sort(key=lambda m: (
             2 if any("k-drama" in str(g).lower() for g in (m.get("genres") or [])) else
             1 if (m.get("tmdb_id", 0) >= 100_000_000 and m.get("original_language") == "ko") else 0

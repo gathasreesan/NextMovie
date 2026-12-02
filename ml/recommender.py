@@ -232,6 +232,14 @@ def _lightweight_prompt_candidates(
                 if g not in target_genres:
                     target_genres.append(g)
 
+    is_anime = bool(re.search(r"\b(anime|manga|shonen|ghibli)\b", prompt, re.I))
+    is_kdrama = bool(re.search(r"\b(k-?drama|korean drama|korean series)\b", prompt, re.I))
+    is_series = bool(re.search(r"\b(tv series|web series|series|tv show|tv shows|shows|season|episodes|binge)\b", prompt, re.I))
+    is_movie = bool(re.search(r"\b(movie|movies|film|films|cinema)\b", prompt, re.I))
+    wants_upcoming = bool(re.search(r"\b(upcoming|unreleased|coming soon|future|next year|2027|2028)\b", prompt, re.I))
+    wants_light = bool(re.search(r"\b(feel-?good|comedy|funny|hilarious|laugh|comfort|heartwarming|family)\b", prompt, re.I))
+    wants_dark = bool(re.search(r"\b(horror|crime|murder|scary|dark|psychological)\b", prompt, re.I))
+
     keywords = [
         w for w in re.findall(r"[a-zA-Z0-9]+", prompt.lower())
         if len(w) >= 3 and w not in _STOPWORDS
@@ -244,12 +252,52 @@ def _lightweight_prompt_candidates(
     )
     if languages:
         q = q.in_("original_language", languages)
+
+    # Apply strict format constraints so "funny movie" returns films, not TV sitcoms
+    if is_anime:
+        q = q.overlaps("genres", ["Anime"])
+    elif is_kdrama:
+        q = q.overlaps("genres", ["K-Drama"])
+    elif is_series and not is_movie:
+        q = q.gte("tmdb_id", 100_000_000)
+    elif is_movie and not is_series:
+        q = q.lt("tmdb_id", 100_000_000)
+
     if target_genres:
         q = q.overlaps("genres", target_genres)
 
-    rows = q.order("vote_average", desc=True).limit(max(limit * 6, 80)).execute().data or []
+    # Fetch both popular current hits AND established top-rated classics (popularity >= 8.0 filters out 1-vote stubs)
+    fetch_cap = max(limit * 4, 45)
+    rows = q.order("popularity", desc=True).limit(fetch_cap).execute().data or []
 
-    # Broaden if strict genre overlap returned sparse pool
+    q_top = (
+        supabase.table("movies")
+        .select("tmdb_id, title, original_language, release_date, vote_average, popularity, genres, poster_path, metadata_soup")
+        .not_.is_("poster_path", "null")
+        .gte("popularity", 8.0)
+        .lt("vote_average", 9.3)
+    )
+    if languages:
+        q_top = q_top.in_("original_language", languages)
+    if is_anime:
+        q_top = q_top.overlaps("genres", ["Anime"])
+    elif is_kdrama:
+        q_top = q_top.overlaps("genres", ["K-Drama"])
+    elif is_series and not is_movie:
+        q_top = q_top.gte("tmdb_id", 100_000_000)
+    elif is_movie and not is_series:
+        q_top = q_top.lt("tmdb_id", 100_000_000)
+    if target_genres:
+        q_top = q_top.overlaps("genres", target_genres)
+
+    top_rated_rows = q_top.order("vote_average", desc=True).limit(fetch_cap).execute().data or []
+    seen_fetch = {int(r["tmdb_id"]) for r in rows}
+    for tr in top_rated_rows:
+        if int(tr["tmdb_id"]) not in seen_fetch:
+            rows.append(tr)
+            seen_fetch.add(int(tr["tmdb_id"]))
+
+    # Broaden only if strict constraints returned fewer than requested
     if len(rows) < limit:
         q2 = (
             supabase.table("movies")
@@ -258,22 +306,54 @@ def _lightweight_prompt_candidates(
         )
         if languages:
             q2 = q2.in_("original_language", languages)
-        extra = q2.order("popularity", desc=True).limit(max(limit * 4, 50)).execute().data or []
-        seen = {int(r["tmdb_id"]) for r in rows}
+        if is_movie and not is_series and not is_anime and not is_kdrama:
+            q2 = q2.lt("tmdb_id", 100_000_000)
+        elif (is_series or is_kdrama) and not is_movie:
+            q2 = q2.gte("tmdb_id", 100_000_000)
+        extra = q2.order("popularity", desc=True).limit(max(limit * 3, 40)).execute().data or []
         for r in extra:
-            if int(r["tmdb_id"]) not in seen:
+            if int(r["tmdb_id"]) not in seen_fetch:
                 rows.append(r)
+                seen_fetch.add(int(r["tmdb_id"]))
 
     target_set = set(target_genres)
     scored_candidates: list[dict] = []
+    today_iso = re.sub(r"[^0-9-]", "", os.environ.get("TODAY_OVERRIDE", "")) or None
+    if not today_iso:
+        from datetime import date
+        today_iso = date.today().isoformat()
+
     for r in rows:
         item = dict(r)
-        text_blob = f"{item.get('title', '')} {item.get('metadata_soup', '')}".lower()
         item_genres = set(item.get("genres") or [])
+        if is_kdrama and (item_genres & {"Reality", "Talk", "News"}):
+            continue
+
+        pop_val = float(item.get("popularity") or 0.0)
+        vote_val = float(item.get("vote_average") or 0.0)
+        rel_str = (item.get("release_date") or "").strip()
+
+        # Skip obscure zero-vote/low-confidence 10.0 stubs unless keyword explicitly matches title
+        title_lower = (item.get("title") or "").lower()
+        kw_title_hit = any(kw in title_lower for kw in keywords)
+        if (pop_val < 5.0 or vote_val >= 9.4) and not kw_title_hit:
+            if vote_val >= 9.4:
+                continue
+
+        text_blob = f"{title_lower} {(item.get('metadata_soup') or '').lower()}"
         genre_hits = len(item_genres & target_set)
         kw_hits = sum(1 for kw in keywords if kw in text_blob)
-        sim = 0.62 + min(0.24, genre_hits * 0.08) + min(0.12, kw_hits * 0.04)
-        item["similarity"] = round(min(0.98, sim), 4)
+
+        sim = 0.60 + min(0.24, genre_hits * 0.08) + min(0.14, kw_hits * 0.04)
+        if wants_light and not wants_dark and (item_genres & {"Horror", "Crime"}):
+            sim -= 0.14
+        if not wants_upcoming and rel_str and rel_str[:10] > today_iso:
+            # Prefer actually released watchable titles unless user asks for upcoming
+            sim -= 0.18
+        if pop_val < 4.0:
+            sim -= 0.12
+
+        item["similarity"] = round(max(0.10, min(0.98, sim)), 4)
         scored_candidates.append(item)
 
     return rerank_candidates(scored_candidates, preferred_languages=languages, limit=limit)

@@ -3,13 +3,14 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -66,6 +67,11 @@ _tmdb_session.mount("https://", HTTPAdapter(max_retries=_tmdb_retry, pool_connec
 _DETAILS_CACHE: dict[int, tuple[float, dict]] = {}
 _DETAILS_TTL_SECONDS = 1800
 _DETAILS_CACHE_MAX = 500
+
+# In-memory TTL cache for Swipe Deck popular candidate pools + thread pool for parallel queries
+_DECK_POPULAR_CACHE: dict[tuple[str, ...], tuple[float, list[dict]]] = {}
+_DECK_POPULAR_TTL_SECONDS = 600
+_DECK_EXECUTOR = ThreadPoolExecutor(max_workers=4)
 
 app = FastAPI(title="NextMovie API", version="2.2.0")
 
@@ -375,25 +381,33 @@ def get_deck_candidates(
     """
     if not user_id.startswith("demo"):
         require_auth_user(user_id, authorization)
-    # 1. Exclude previously interacted movies
+    # 1. Fetch user's seen interactions and taste profile concurrently
     seen_ids = set()
     user_row = {}
     if not user_id.startswith("demo"):
-        try:
-            inter_resp = (
+        def _fetch_seen():
+            return (
                 supabase.table("user_interactions")
                 .select("tmdb_id")
                 .eq("user_id", user_id)
                 .execute()
-            )
-            seen_ids = {int(r["tmdb_id"]) for r in (inter_resp.data or []) if r.get("tmdb_id") is not None}
-            user_row = (
+            ).data or []
+
+        def _fetch_user():
+            return (
                 supabase.table("users")
                 .select("taste_embedding, preferred_languages")
                 .eq("id", user_id)
                 .single()
                 .execute()
             ).data or {}
+
+        try:
+            f_seen = _DECK_EXECUTOR.submit(_fetch_seen)
+            f_user = _DECK_EXECUTOR.submit(_fetch_user)
+            seen_rows = f_seen.result(timeout=10)
+            user_row = f_user.result(timeout=10)
+            seen_ids = {int(r["tmdb_id"]) for r in seen_rows if r.get("tmdb_id") is not None}
         except Exception:
             pass
 
@@ -404,22 +418,31 @@ def get_deck_candidates(
     if taste_vec:
         if isinstance(taste_vec, str):
             taste_vec = [float(x) for x in taste_vec.strip("[]").split(",") if x.strip()]
-        raw = retrieve_candidates(taste_vec, top_k=max(limit * 3, 60), languages=pref_langs)
+        raw = retrieve_candidates(taste_vec, top_k=max(limit * 2, 24), languages=pref_langs)
         filtered = [c for c in raw if int(c["tmdb_id"]) not in seen_ids]
         candidates = rerank_candidates(filtered, preferred_languages=pref_langs, limit=limit)
 
-    # 3. Fallback or top-up if candidates pool is smaller than limit
+    # 3. Cached popular top-up if candidates pool is smaller than limit
     if len(candidates) < limit:
-        needed = limit - len(candidates)
         existing_cand_ids = {int(c["tmdb_id"]) for c in candidates} | seen_ids
-        q = (
-            supabase.table("movies")
-            .select("tmdb_id, title, original_language, release_date, vote_average, popularity, genres, poster_path, metadata_soup")
-            .not_.is_("poster_path", "null")
-        )
-        if pref_langs:
-            q = q.in_("original_language", pref_langs)
-        extra = q.order("popularity", desc=True).limit(needed * 4).execute().data or []
+        cache_key = tuple(sorted(pref_langs)) if pref_langs else ("__all__",)
+        now_ts = time.time()
+        cached_pool = _DECK_POPULAR_CACHE.get(cache_key)
+        if cached_pool and (now_ts - cached_pool[0]) < _DECK_POPULAR_TTL_SECONDS:
+            extra = cached_pool[1]
+        else:
+            q = (
+                supabase.table("movies")
+                .select("tmdb_id, title, original_language, release_date, vote_average, popularity, genres, poster_path, metadata_soup")
+                .not_.is_("poster_path", "null")
+            )
+            if pref_langs:
+                q = q.in_("original_language", pref_langs)
+            extra = q.order("popularity", desc=True).limit(60).execute().data or []
+            if len(_DECK_POPULAR_CACHE) >= 32:
+                _DECK_POPULAR_CACHE.clear()
+            _DECK_POPULAR_CACHE[cache_key] = (now_ts, extra)
+
         for m in extra:
             if int(m["tmdb_id"]) not in existing_cand_ids:
                 candidates.append(m)
@@ -431,7 +454,7 @@ def get_deck_candidates(
     deck = []
     for c in candidates:
         soup = c.get("metadata_soup")
-        overview = c.get("overview") or extract_movie_overview(soup)
+        overview = (c.get("overview") or extract_movie_overview(soup) or "")[:240]
         score_val = float(c.get("score") or 0.85)
         pct = min(99, max(75, int(score_val * 100)))
 
@@ -496,9 +519,10 @@ def get_deck_candidates(
 @app.post("/movies/deck/swipe")
 def record_deck_swipe(
     payload: DeckSwipeRequest,
+    background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ):
-    """Record a rapid swipe action (approve/reject). Trains taste embeddings in real-time."""
+    """Record a rapid swipe action (approve/reject). Trains taste embeddings asynchronously."""
     if payload.user_id.startswith("demo"):
         return {
             "status": "ok",
@@ -513,7 +537,8 @@ def record_deck_swipe(
         vector_action = "like" if payload.action in ["approve", "like"] else "dislike"
         if payload.action == "watchlist":
             vector_action = "watchlist"
-        res = log_interaction(payload.user_id, payload.tmdb_id, vector_action)
+        log_interaction(payload.user_id, payload.tmdb_id, vector_action, recompute=False)
+        background_tasks.add_task(recompute_taste_embedding, payload.user_id)
         return {
             "status": "ok",
             "tmdb_id": payload.tmdb_id,

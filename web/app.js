@@ -69,6 +69,7 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
     let deckQueue = [];
     let deckApprovedCount = 0;
     let deckRejectedCount = 0;
+    let deckLoadingPromise = null;
     let activeMatchedCard = null;
     let isDragging = false;
     let dragStartX = 0;
@@ -307,6 +308,7 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
       if (expGrid) expGrid.innerHTML = "";
       if (typeof cleanupActiveCardListeners === "function") cleanupActiveCardListeners();
       deckQueue = [];
+      deckLoadingPromise = null;
       deckApprovedCount = 0;
       deckRejectedCount = 0;
       userActions.clear();
@@ -357,6 +359,7 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
         showTopView("appShell");
         initSidebarState();
         switchPage("concierge");
+        setTimeout(() => { if (!deckQueue.length) fetchDeckCandidates(10); }, 400);
         return;
       }
 
@@ -384,6 +387,7 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
         showTopView("appShell");
         initSidebarState();
         switchPage("concierge");
+        setTimeout(() => { if (!deckQueue.length) fetchDeckCandidates(10); }, 400);
       }
     }
 
@@ -947,25 +951,59 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
     /* =====================================================
        5. "MATCH WITH YOUR FILM" SWIPE DECK LOGIC
     ===================================================== */
-    async function initDeckView() {
-      if (deckQueue.length < 3) {
-        await fetchDeckCandidates();
-      }
-      renderDeckStack();
-      setupDeckHotkeys();
+    function preloadDeckPosters(cards) {
+      (cards || []).slice(0, 4).forEach(c => {
+        if (c && c.poster_path) {
+          const img = new Image();
+          img.src = `${TMDB_IMG}${c.poster_path}`;
+        }
+      });
     }
 
-    async function fetchDeckCandidates() {
-      try {
-        const uid = currentUser ? currentUser.user_id : "demo";
-        const res = await authFetch(`${API_BASE}/deck/candidates?user_id=${uid}&limit=20`);
-        if (!res.ok) return;
-        const data = await res.json();
-        const incoming = (data.candidates || []).filter(c => !deckQueue.some(q => q.tmdb_id === c.tmdb_id));
-        deckQueue.push(...incoming);
-      } catch (err) {
-        console.error("Error loading candidate deck:", err);
+    function renderDeckLoadingState() {
+      const container = document.getElementById("deckCardStack");
+      if (!container) return;
+      container.innerHTML = `
+        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; text-align:center; padding:30px; background:var(--surface); border:1px solid var(--border); border-radius:var(--r-2xl);">
+          <div style="width:42px; height:42px; border-radius:50%; border:3px solid rgba(255,255,255,0.12); border-top-color:var(--accent); animation:spin 0.8s linear infinite; margin-bottom:14px;"></div>
+          <h3 style="font-size:1.05rem; color:#fff; margin-bottom:4px;">Preparing Your Deck</h3>
+          <p style="font-size:0.8rem; color:var(--text-muted);">Selecting tailored films and series...</p>
+        </div>
+      `;
+    }
+
+    async function initDeckView() {
+      setupDeckHotkeys();
+      if (deckQueue.length > 0) {
+        renderDeckStack();
+        if (deckQueue.length < 4) {
+          fetchDeckCandidates(12);
+        }
+        return;
       }
+      renderDeckLoadingState();
+      await fetchDeckCandidates(12);
+      renderDeckStack();
+    }
+
+    async function fetchDeckCandidates(batchLimit = 12) {
+      if (deckLoadingPromise) return deckLoadingPromise;
+      deckLoadingPromise = (async () => {
+        try {
+          const uid = currentUser ? currentUser.user_id : "demo";
+          const res = await authFetch(`${API_BASE}/deck/candidates?user_id=${uid}&limit=${batchLimit}`);
+          if (!res.ok) return;
+          const data = await res.json();
+          const incoming = (data.candidates || []).filter(c => !deckQueue.some(q => q.tmdb_id === c.tmdb_id));
+          deckQueue.push(...incoming);
+          preloadDeckPosters(deckQueue);
+        } catch (err) {
+          console.error("Error loading candidate deck:", err);
+        } finally {
+          deckLoadingPromise = null;
+        }
+      })();
+      return deckLoadingPromise;
     }
 
     function renderDeckStack() {
@@ -978,7 +1016,7 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
             </div>
             <h3 style="font-size:1.15rem; color:#fff; margin-bottom:6px;">Deck Fully Calibrated</h3>
             <p style="font-size:0.84rem; color:var(--text-muted); margin-bottom:18px;">You've evaluated all active candidates in this cycle.</p>
-            <button class="btn-primary" onclick="deckQueue=[]; fetchDeckCandidates().then(renderDeckStack)">Load Fresh Batch</button>
+            <button class="btn-primary" onclick="deckQueue=[]; renderDeckLoadingState(); fetchDeckCandidates(12).then(renderDeckStack)">Load Fresh Batch</button>
           </div>
         `;
         return;

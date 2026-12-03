@@ -92,8 +92,8 @@ def _parse_embedding(raw: object) -> np.ndarray | None:
     return vec if vec.size == 1024 else None
 
 
-def log_interaction(user_id: str, tmdb_id: int, action: str) -> dict:
-    """Insert a user interaction and refresh the user's `taste_embedding`."""
+def log_interaction(user_id: str, tmdb_id: int, action: str, recompute: bool = True) -> dict:
+    """Insert a user interaction and optionally refresh the user's `taste_embedding`."""
     if action not in ACTION_WEIGHTS:
         raise ValueError(f"Invalid action '{action}'. Expected one of {list(ACTION_WEIGHTS)}.")
 
@@ -104,10 +104,10 @@ def log_interaction(user_id: str, tmdb_id: int, action: str) -> dict:
         .insert({"user_id": user_id, "tmdb_id": tmdb_id, "action": action})
         .execute()
     )
-    updated_vec = recompute_taste_embedding(user_id)
+    updated_vec = recompute_taste_embedding(user_id) if recompute else None
     return {
         "interaction": inserted.data[0] if inserted.data else None,
-        "taste_updated": updated_vec is not None,
+        "taste_updated": updated_vec is not None if recompute else True,
     }
 
 

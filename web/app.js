@@ -626,6 +626,9 @@ const API_BASE = (typeof window !== "undefined" && window.location && window.loc
         if (mobEl) mobEl.classList.toggle("active", key === page);
       });
 
+      const topBar = document.getElementById("universalTopBar");
+      if (topBar) topBar.classList.toggle("hidden", page === "deck");
+
       if (page === "deck") {
         initDeckView();
       } else if (page === "explore") {
